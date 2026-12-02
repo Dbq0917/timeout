@@ -32,4 +32,5 @@ func defaultResponse(c *gin.Context) {
 type Timeout struct {
 	timeout  time.Duration
 	response gin.HandlerFunc
+	bufPool  *BufferPool
 }

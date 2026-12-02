@@ -11,8 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var bufPool *BufferPool
-
 const (
 	defaultTimeout = 5 * time.Second
 )
@@ -28,6 +26,7 @@ func New(opts ...Option) gin.HandlerFunc {
 	t := &Timeout{
 		timeout:  defaultTimeout,
 		response: defaultResponse,
+		bufPool:  &BufferPool{},
 	}
 
 	// Apply each option to the Timeout instance
@@ -40,15 +39,17 @@ func New(opts ...Option) gin.HandlerFunc {
 		opt(t)
 	}
 
-	// Initialize the buffer pool for response writers.
-	bufPool = &BufferPool{}
-
 	return func(c *gin.Context) {
 		// Swap the response writer with a buffered writer.
 		w := c.Writer
-		buffer := bufPool.Get()
+		buffer := t.bufPool.Get()
 		tw := NewWriter(w, buffer)
 		c.Writer = tw
+		// Always put the original writer back before returning to the outer
+		// middleware, no matter which branch below finishes the request.
+		defer func() {
+			c.Writer = w
+		}()
 		buffer.Reset()
 
 		// Set a deadline on the request context so handlers can detect
@@ -85,7 +86,7 @@ func New(opts ...Option) gin.HandlerFunc {
 		case pi := <-panicChan:
 			// Goroutine is done (deferred recover ran), safe to touch c.
 			tw.FreeBuffer()
-			bufPool.Put(buffer)
+			t.bufPool.Put(buffer)
 			c.Writer = w
 			// If in debug mode, write error and stack trace to response for easier debugging.
 			if gin.IsDebugging() {
@@ -104,7 +105,6 @@ func New(opts ...Option) gin.HandlerFunc {
 		case <-finish:
 			// Goroutine is done, safe to touch c. Flush buffer to response.
 			tw.mu.Lock()
-			defer tw.mu.Unlock()
 			dst := tw.ResponseWriter.Header()
 			maps.Copy(dst, tw.Header())
 
@@ -120,20 +120,14 @@ func New(opts ...Option) gin.HandlerFunc {
 				}
 			}
 			tw.FreeBuffer()
-			bufPool.Put(buffer)
+			tw.mu.Unlock()
+			t.bufPool.Put(buffer)
+			c.Writer = w
 
 		case <-timer.C:
 			tw.mu.Lock()
 			tw.timeout = true
-			tw.FreeBuffer()
-			bufPool.Put(buffer)
 			tw.mu.Unlock()
-
-			timeoutCtx := c.Copy()
-			timeoutCtx.Writer = w
-			if !w.Written() {
-				t.response(timeoutCtx)
-			}
 
 			// Wait for the goroutine to finish to avoid data race on c.index.
 			// The context deadline has already fired, so well-behaved handlers
@@ -142,6 +136,20 @@ func New(opts ...Option) gin.HandlerFunc {
 			select {
 			case <-finish:
 			case <-panicChan:
+			}
+
+			// The handler goroutine is done. It is now safe to release the
+			// buffer and restore the original writer on c.
+			tw.mu.Lock()
+			tw.FreeBuffer()
+			tw.mu.Unlock()
+			t.bufPool.Put(buffer)
+			c.Writer = w
+
+			timeoutCtx := c.Copy()
+			timeoutCtx.Writer = w
+			if !w.Written() {
+				t.response(timeoutCtx)
 			}
 
 			// Goroutine is done. Safe to modify c.index now.

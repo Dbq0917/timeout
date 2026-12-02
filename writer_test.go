@@ -880,6 +880,61 @@ func TestRouteLevel_MultipleRoutes(t *testing.T) {
 	assert.Equal(t, "slow timeout", w2.Body.String())
 }
 
+func TestWriterRestoredAfterSuccess(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+
+	var original, restored gin.ResponseWriter
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		original = c.Writer
+		c.Next()
+		restored = c.Writer
+	})
+	r.GET("/fast", New(
+		WithTimeout(1*time.Second),
+		WithResponse(testResponse),
+	), func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fast", nil)
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, original, restored, "original writer should be restored after success")
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "ok", w.Body.String())
+}
+
+func TestWriterRestoredAfterTimeout(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+
+	var original, restored gin.ResponseWriter
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		original = c.Writer
+		c.Next()
+		restored = c.Writer
+	})
+	r.GET("/slow", New(
+		WithTimeout(5*time.Millisecond),
+		WithResponse(func(c *gin.Context) {
+			c.String(http.StatusRequestTimeout, "timeout")
+		}),
+	), func(c *gin.Context) {
+		time.Sleep(30 * time.Millisecond)
+		c.String(http.StatusOK, "late body")
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/slow", nil)
+	r.ServeHTTP(w, req)
+
+	assert.Equal(t, original, restored, "original writer should be restored after timeout")
+	assert.Equal(t, http.StatusRequestTimeout, w.Code)
+	assert.Equal(t, "timeout", w.Body.String())
+}
+
 // TestRouteLevel_ConcurrentRequests verifies that route-level timeout
 // handles concurrent requests without data races.
 func TestRouteLevel_ConcurrentRequests(t *testing.T) {

@@ -31,18 +31,23 @@ func NewWriter(w gin.ResponseWriter, buf *bytes.Buffer) *Writer {
 // underlying ResponseWriter immediately. After this call, WriteHeader
 // becomes a no-op. See test case `TestWriter_WriteHeaderNow` for details.
 func (w *Writer) WriteHeaderNow() {
-	if !w.wroteHeaders {
-		if w.code == 0 {
-			w.code = http.StatusOK
-		}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-		// Copy headers from our cache to the underlying ResponseWriter
-		dst := w.ResponseWriter.Header()
-		maps.Copy(dst, w.headers)
-
-		w.wroteHeaders = true
-		w.ResponseWriter.WriteHeader(w.code)
+	if w.timeout || w.wroteHeaders {
+		return
 	}
+
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+
+	// Copy headers from our cache to the underlying ResponseWriter
+	dst := w.ResponseWriter.Header()
+	maps.Copy(dst, w.headers)
+
+	w.wroteHeaders = true
+	w.ResponseWriter.WriteHeader(w.code)
 }
 
 // WriteHeader stores the HTTP status code for later use.
@@ -99,6 +104,10 @@ func (w *Writer) Size() int {
 
 // FreeBuffer will release buffer pointer
 func (w *Writer) FreeBuffer() {
+	if w.body == nil {
+		return
+	}
+
 	// if not reset body,old bytes will put in bufPool
 	w.body.Reset()
 	w.size = -1
